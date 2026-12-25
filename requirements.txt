@@ -2,4 +2,3 @@ Flask
 PyYAML
 icmplib
 Flask-HTTPAuth
-python-telegram-bot==13.15

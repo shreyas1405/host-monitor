@@ -7,18 +7,20 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Literal, List, Optional
+from typing import Literal, List, Optional
 
 import csv
 from datetime import datetime, timezone
-from collections import deque
 from pathlib import Path
 import os
 
-from flask import Flask, current_app, jsonify, render_template_string
+from flask import Flask, abort, current_app, jsonify, render_template_string, request
 from flask_httpauth import HTTPBasicAuth
 from icmplib import ping
 import yaml
+
+import alerts
+import storage
 
 
 CheckType = Literal["ping", "tcp"]
@@ -35,13 +37,14 @@ class Target:
     last_rtt_ms: Optional[float] = field(default=None)
     last_checked: Optional[float] = field(default=None)
     last_error: Optional[str] = field(default=None)
-    history: deque[str] = field(default_factory=lambda: deque(maxlen=100))
 
 
 CONFIG_PATH = Path("targets.yaml")
 LOG_PATH = Path("logs") / "status_log.csv"
-ALERT_LOG_PATH = Path("logs") / "alerts.log"
 PROBE_INTERVAL_SECONDS = 10
+PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
+ALERT_COOLDOWN_SECONDS = float(os.environ.get("MONITOR_ALERT_COOLDOWN", "300"))
+RETENTION_DAYS = float(os.environ.get("MONITOR_RETENTION_DAYS", "30"))
 
 # Guards Target fields. Never held while probing, so pages do not wait on the network.
 STATE_LOCK = threading.Lock()
@@ -63,6 +66,8 @@ def load_targets() -> List[Target]:
                 port=entry.get("port"),
             )
         )
+    if len({t.name for t in targets}) != len(targets):
+        raise ValueError(f"{CONFIG_PATH}: target names must be unique, history is stored by name")
     return targets
 
 
@@ -70,6 +75,7 @@ TARGETS: List[Target] = load_targets()
 
 
 def log_result(target: Target) -> None:
+    """Append to the CSV log, for tools that read it. Enabled with MONITOR_CSV_LOG=true."""
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     is_new = not LOG_PATH.exists()
     with LOG_PATH.open(mode="a", newline="") as f:
@@ -103,44 +109,23 @@ def log_result(target: Target) -> None:
         )
 
 
-def log_alert(event: str, target: Target) -> None:
-    port = f":{target.port}" if target.port else ""
-    line = f"[{event}] {datetime.now(timezone.utc).isoformat()} - {target.name} ({target.host}{port})"
-    logging.warning(line)
-    ALERT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with ALERT_LOG_PATH.open("a", encoding="utf-8") as f:
-        f.write(line + "\n")
-
-
-# Each hook is called as hook(event, target) once per change, event is "ALERT" or "RECOVERY".
-ALERT_HOOKS: List[Callable[[str, Target], None]] = [log_alert]
-
-
 def record_result(
     target: Target, status: str, rtt_ms: Optional[float] = None, error: Optional[str] = None
 ) -> None:
-    """Store one probe result, log it, and alert only when the status changed."""
+    """Publish one probe result to the pages, the database and, on a change, the alert channels."""
+    now = time.time()
     with STATE_LOCK:
-        previous = target.status
         target.status = status
         target.last_rtt_ms = rtt_ms
         target.last_error = error
-        target.last_checked = time.time()
-        target.history.append(status)
+        target.last_checked = now
 
-    if status == "DOWN" and previous != "DOWN":
-        event = "ALERT"
-    elif status == "UP" and previous == "DOWN":
-        event = "RECOVERY"
-    else:
-        event = None
+    event = storage.record(now, target.name, status, rtt_ms, error, ALERT_COOLDOWN_SECONDS)
     if event:
-        for hook in ALERT_HOOKS:
-            try:
-                hook(event, target)
-            except Exception:
-                logging.exception("Alert hook failed for %s", target.name)
-    log_result(target)
+        alerts.send({"event": event, "target": target.name, "host": target.host, "port": target.port,
+                     "time": storage.iso(now), "error": error})
+    if os.environ.get("MONITOR_CSV_LOG", "").lower() == "true":
+        log_result(target)
 
 
 def check_ping(target: Target, count: int = 1, timeout: float = 1.0) -> None:
@@ -176,34 +161,45 @@ def check_tcp(target: Target, timeout: float = 1.0) -> None:
     record_result(target, "UP", rtt_ms=rtt_ms)
 
 
-def run_one_cycle() -> None:
+def run_one_cycle() -> bool:
+    """Check every target once. Returns False if any result could not be processed."""
+    ok = True
     for t in TARGETS:
         try:
             if t.type == "ping":
                 check_ping(t)
             elif t.type == "tcp":
                 check_tcp(t)
-        except Exception:  # e.g. disk full while logging: keep checking the other targets
+        except Exception:  # e.g. disk full: keep checking the other targets
             logging.exception("Check failed for %s", t.name)
+            ok = False
+    return ok
 
 
-def probe_forever() -> None:
-    while True:
-        run_one_cycle()
-        time.sleep(PROBE_INTERVAL_SECONDS)
+class Prober(threading.Thread):
+    """Checks all targets in the background and deletes old history once a day."""
 
+    def __init__(self) -> None:
+        super().__init__(name="probe", daemon=True)
+        self.last_cycle_ok = True
 
-def uptime_percent(target: Target) -> float:
-    if not target.history:
-        return 0.0
-    up = sum(1 for s in target.history if s == "UP")
-    return (up / len(target.history)) * 100.0
+    def run(self) -> None:
+        next_prune = 0.0
+        while True:
+            self.last_cycle_ok = run_one_cycle()
+            if time.time() >= next_prune:
+                try:
+                    storage.prune(time.time() - RETENTION_DAYS * 24 * 60 * 60)
+                    next_prune = time.time() + PRUNE_INTERVAL_SECONDS
+                except Exception:
+                    logging.exception("Deleting old history failed")
+            time.sleep(PROBE_INTERVAL_SECONDS)
 
 
 def snapshot() -> List[dict]:
     """Copy of the current state, safe to render while a probe is running."""
     with STATE_LOCK:
-        return [
+        rows = [
             {
                 "name": t.name,
                 "host": t.host,
@@ -211,16 +207,14 @@ def snapshot() -> List[dict]:
                 "port": t.port,
                 "status": t.status,
                 "last_rtt_ms": t.last_rtt_ms,
-                "uptime_percent": uptime_percent(t),
-                "last_checked": datetime.fromtimestamp(t.last_checked, timezone.utc).isoformat(
-                    timespec="seconds"
-                )
-                if t.last_checked
-                else None,
+                "last_checked": storage.iso(t.last_checked),
                 "last_error": t.last_error,
             }
             for t in TARGETS
         ]
+    for row in rows:
+        row["uptime_percent"] = storage.uptime_percent(row["name"])
+    return rows
 
 
 # ---------- Basic Auth setup ----------
@@ -228,8 +222,13 @@ def snapshot() -> List[dict]:
 auth = HTTPBasicAuth()
 
 
-def load_credentials() -> tuple[str, str]:
-    """Read the login from the environment. There is deliberately no default."""
+def load_credentials() -> Optional[tuple[str, str]]:
+    """Read the login from the environment. Returns None only when login is explicitly disabled."""
+    if os.environ.get("MONITOR_AUTH_DISABLED", "false").lower() == "true":
+        if os.environ.get("ENV", "").lower() == "production":
+            raise RuntimeError("MONITOR_AUTH_DISABLED is not allowed with ENV=production.")
+        logging.warning("Login is disabled: anyone who can reach this port sees the dashboard.")
+        return None
     user = os.environ.get("MONITOR_USER")
     password = os.environ.get("MONITOR_PASSWORD")
     if not user or not password:
@@ -242,6 +241,8 @@ def load_credentials() -> tuple[str, str]:
 @auth.verify_password
 def verify_password(username, password):
     # Constant-time comparison. Hashing would only add CPU load: the environment holds the plain text.
+    if current_app.config["CREDENTIALS"] is None:
+        return "anonymous"
     expected_user, expected_password = current_app.config["CREDENTIALS"]
     user_ok = hmac.compare_digest(username.encode(), expected_user.encode())
     password_ok = hmac.compare_digest(password.encode(), expected_password.encode())
@@ -354,11 +355,22 @@ TEMPLATE = """
 """
 
 
+def requested_limit() -> int:
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except ValueError:
+        limit = 0
+    if not 1 <= limit <= 1000:
+        abort(400, "limit must be a number from 1 to 1000")
+    return limit
+
+
 def create_app() -> Flask:
     """App factory, also used by `flask run`. Fails when no login is configured."""
     app = Flask(__name__)
     app.config["CREDENTIALS"] = load_credentials()
-    probe = threading.Thread(target=probe_forever, name="probe", daemon=True)
+    storage.init()
+    prober = Prober()
 
     @app.route("/")
     @auth.login_required
@@ -370,12 +382,25 @@ def create_app() -> Flask:
     def api_status():
         return jsonify(targets=snapshot())
 
+    @app.route("/api/history")
+    @auth.login_required
+    def api_history():
+        return jsonify(history=storage.history(request.args.get("target"), requested_limit()))
+
+    @app.route("/api/incidents")
+    @auth.login_required
+    def api_incidents():
+        return jsonify(incidents=storage.incidents(requested_limit()))
+
     @app.route("/health")
     def health():  # no login, so it reveals nothing about the targets
-        alive = probe.is_alive()
-        return jsonify(status="ok" if alive else "probe stopped"), 200 if alive else 503
+        if not prober.is_alive():
+            return jsonify(status="probe stopped"), 503
+        if not prober.last_cycle_ok:
+            return jsonify(status="results are not being saved"), 503
+        return jsonify(status="ok")
 
-    probe.start()
+    prober.start()
     return app
 
 
@@ -389,11 +414,13 @@ def print_status():
 
 def main():
     if "--serve" in sys.argv[1:]:
-        create_app().run(
-            host=os.environ.get("MONITOR_HOST", "127.0.0.1"),
-            port=int(os.environ.get("MONITOR_PORT", "5055")),
-        )
+        host = os.environ.get("MONITOR_HOST", "127.0.0.1")
+        app = create_app()
+        if app.config["CREDENTIALS"] is None and host not in ("127.0.0.1", "::1", "localhost"):
+            raise SystemExit("MONITOR_AUTH_DISABLED needs MONITOR_HOST to be a loopback address.")
+        app.run(host=host, port=int(os.environ.get("MONITOR_PORT", "5055")))
         return
+    storage.init()
     run_one_cycle()
     print_status()
 

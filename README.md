@@ -52,8 +52,11 @@ host-monitor/
 ├── Dockerfile             # Docker configuration
 ├── config_example.yaml    # Example configuration file
 ├── targets.yaml           # Default monitoring targets
-├── test_monitor.py        # Unit tests (no network access)
-├── logs/                  # status_log.csv and alerts.log (auto-created)
+├── storage.py              # SQLite history, incidents and alert state
+├── alerts.py               # Console, file, webhook and Telegram alerts
+├── tests/                  # Unit tests (no network access)
+├── data/                   # monitor.db (auto-created)
+├── logs/                   # alerts.log and optional status_log.csv (auto-created)
 ├── .gitignore            # Git ignore rules
 └── README.md             # This file
 ```
@@ -105,8 +108,21 @@ The dashboard listens on http://127.0.0.1:5055. Set `MONITOR_HOST` or `MONITOR_P
 | Path | Login | Returns |
 |------|-------|---------|
 | `/` | yes | HTML dashboard |
-| `/api/status` | yes | Current state of every target as JSON |
-| `/health` | no | 200 while the background checks run, 503 if they stopped |
+| `/api/status` | yes | Current state of every target |
+| `/api/history?target=NAME&limit=100` | yes | Past results, newest first; both parameters are optional |
+| `/api/incidents?limit=100` | yes | Outages, newest first; `ended` is null while one is ongoing |
+| `/health` | no | 200 while checks run and are saved, otherwise 503 |
+
+| Environment variable | Default | Purpose |
+|------|-------|---------|
+| `MONITOR_USER`, `MONITOR_PASSWORD` | none, required | Dashboard login |
+| `MONITOR_AUTH_DISABLED` | `false` | `true` removes the login. Refused with `ENV=production` or a non-loopback `MONITOR_HOST` |
+| `MONITOR_HOST`, `MONITOR_PORT` | `127.0.0.1`, `5055` | Listen address |
+| `MONITOR_ALERT_COOLDOWN` | `300` | Seconds between alerts for the same target |
+| `MONITOR_RETENTION_DAYS` | `30` | Older history is deleted once a day |
+| `MONITOR_CSV_LOG` | `false` | `true` also appends results to `logs/status_log.csv` |
+| `MONITOR_WEBHOOK_URL` | unset | Receives each alert as a JSON POST |
+| `TG_TOKEN`, `TG_CHAT_ID` | unset | Sends alerts to a Telegram chat |
 
 Basic Auth sends the password unencrypted, so put the dashboard behind HTTPS before exposing it beyond your own machine.
 
@@ -137,6 +153,7 @@ docker run -d \
   -p 127.0.0.1:5055:5055 \
   -e MONITOR_USER -e MONITOR_PASSWORD \
   -v $(pwd)/targets.yaml:/app/targets.yaml \
+  -v $(pwd)/data:/app/data \
   -v $(pwd)/logs:/app/logs \
   host-monitor:latest
 ```
@@ -240,13 +257,15 @@ timestamp,event_type,host_name,ip_address,service_name,port,status,details
 
 ### Alert Log File
 
-Alerts go to the console and `logs/alerts.log`. Each outage is reported once when a target goes down and once when it recovers, not on every check:
+Alerts go to the console and `logs/alerts.log`, plus a webhook or Telegram if configured. Each outage is reported once when a target goes down and once when it recovers, not on every check:
 ```
-[ALERT] 2025-01-01T10:31:20.104512+00:00 - database-server (192.168.1.101)
-[RECOVERY] 2025-01-01T10:36:00.291034+00:00 - database-server (192.168.1.101)
+[ALERT] 2025-01-01T10:31:20+00:00 - database-server (192.168.1.101) - No reply
+[RECOVERY] 2025-01-01T10:36:00+00:00 - database-server (192.168.1.101)
 ```
 
-To send alerts elsewhere, append a function `hook(event, target)` to `ALERT_HOOKS` in `monitor.py`.
+A target that keeps going up and down alerts at most once per `MONITOR_ALERT_COOLDOWN`. If it is still down when the cooldown ends, the delayed alert is sent then. Alert state is stored in the database, so restarting the monitor does not repeat an alert.
+
+To send alerts elsewhere, add a function that takes the event dict to `CHANNELS` in `alerts.py`.
 
 ---
 

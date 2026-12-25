@@ -7,9 +7,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+ENV ENV=production
 ENV MONITOR_HOST=0.0.0.0
-ENV TG_TOKEN=""
-ENV TG_CHAT_ID=""
 
 EXPOSE 5055
 
