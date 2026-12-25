@@ -435,10 +435,13 @@ def print_status():
 def main():
     if "--serve" in sys.argv[1:]:
         host = os.environ.get("MONITOR_HOST", "127.0.0.1")
+        # Listen before the first check, so a target on this port is not reported down at startup.
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        listener = socket.create_server((host, int(os.environ.get("MONITOR_PORT", "5055"))), family=family)
         app = create_app()
         if app.config["CREDENTIALS"] is None and host not in ("127.0.0.1", "::1", "localhost"):
             raise SystemExit("MONITOR_AUTH_DISABLED needs MONITOR_HOST to be a loopback address.")
-        waitress.serve(app, host=host, port=int(os.environ.get("MONITOR_PORT", "5055")), ident=None)
+        waitress.serve(app, sockets=[listener], ident=None)
         return
     storage.init()
     run_one_cycle()

@@ -152,7 +152,7 @@
       "id": 3,
       "type": "stat",
       "title": "Alerts sent, 24 h",
-      "description": "Outage alerts sent to the console, file, webhook or Telegram.",
+      "description": "Outage alerts sent to the console, file, webhook or Telegram. Alerts sent before Prometheus first read the counter are not included.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

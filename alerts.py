@@ -20,7 +20,7 @@ def _post_json(url: str, payload: dict) -> None:
     if not url.startswith(("http://", "https://")):  # urllib would also open file:// URLs
         raise ValueError("alert URL must start with http:// or https://")
     request = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS):
+    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS):  # nosec B310 # scheme checked above
         pass
 
 

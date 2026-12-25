@@ -1,109 +1,69 @@
-# Host & Service Monitoring Tool
+# Host & Service Monitor
 
-## Project Overview
+Checks hosts with ping and services with TCP connections every 10 seconds, stores the results in SQLite, and sends one alert when a target goes down and one when it recovers. It has a small web dashboard, a JSON API and Prometheus metrics.
 
-**Host Monitor** is a comprehensive host and service monitoring tool built with Python and containerized using Docker. It continuously monitors the health and availability of hosts and services on your network, providing real-time alerts and comprehensive reporting capabilities.
+Built as part of a networking project. [secure-small-office-monitoring](https://github.com/shreyas1405/secure-small-office-monitoring) holds the network design it watches, and its [case study](https://github.com/shreyas1405/secure-small-office-monitoring/blob/main/docs/PORTFOLIO_CASE_STUDY.md) describes how the projects fit together.
 
-This tool was developed as part of a networking engineering project to address the need for lightweight, efficient host monitoring with minimal configuration overhead.
+## Run it with Docker
 
----
-
-## Features
-
-✅ **Real-time Host Monitoring**
-  - Continuous ICMP ping monitoring of configured hosts
-  - Configurable monitoring intervals and timeout thresholds
-  - Automatic detection of host availability changes
-
-✅ **Service Health Monitoring**
-  - TCP port/service availability checks
-  - Multi-service monitoring per host
-  - Service status tracking and logging
-
-✅ **Alert System**
-  - Immediate notifications when hosts/services go down
-  - Alert delivery via multiple channels (console, file, optional email)
-  - Alert deduplication to prevent notification spam
-  - Customizable alert thresholds
-
-✅ **Data Logging & Reports**
-  - Comprehensive event logging in CSV format
-  - Historical data storage for trend analysis
-  - Support for custom log locations
-
-✅ **Configuration Management**
-  - YAML-based configuration file for easy customization
-  - Separate config examples provided
-  - Support for complex monitoring scenarios
-
-✅ **Docker Support**
-  - Full Docker containerization
-  - Pre-configured Dockerfile for easy deployment
-  - Environment variable configuration support
-
----
-
-## Project Structure
-
-```
-host-monitor/
-├── monitor.py              # Main monitoring engine
-├── requirements.txt        # Python dependencies
-├── Dockerfile             # Docker configuration
-├── config_example.yaml    # Example configuration file
-├── targets.yaml           # Default monitoring targets
-├── storage.py              # SQLite history, incidents and alert state
-├── alerts.py               # Console, file, webhook and Telegram alerts
-├── tests/                  # Unit tests (no network access)
-├── data/                   # monitor.db (auto-created)
-├── logs/                   # alerts.log and optional status_log.csv (auto-created)
-├── .gitignore            # Git ignore rules
-└── README.md             # This file
-```
-
----
-
-## Installation & Setup
-
-### Option 1: Local Python Installation
-
-**Prerequisites:**
-- Python 3.8+
-- pip (Python package manager)
-- Linux/macOS (for ping functionality)
-
-**Steps:**
-
-1. Clone the repository:
 ```bash
 git clone https://github.com/shreyas1405/host-monitor.git
 cd host-monitor
-```
-
-2. Install dependencies:
-```bash
-pip install -r requirements.txt
-```
-
-3. Configure your monitoring targets:
-```bash
-cp config_example.yaml targets.yaml
-# Edit targets.yaml to add your hosts and services
-```
-
-4. Check every target once and print the result:
-```bash
-python monitor.py
-```
-
-5. Or start the web dashboard. It needs a login from the environment and will not start without one:
-```bash
 export MONITOR_USER=admin
 export MONITOR_PASSWORD='choose-a-long-password'
-python monitor.py --serve
+docker compose up -d --build
 ```
 
-The dashboard listens on http://127.0.0.1:5055. Set `MONITOR_HOST` or `MONITOR_PORT` to change that. A background thread checks the targets every 10 seconds, so loading a page never starts a check.
+Open http://127.0.0.1:5055. Add Prometheus (http://127.0.0.1:5056) and Grafana (http://127.0.0.1:5057, same login) with:
+
+```bash
+docker compose --profile monitoring up -d --build
+```
+
+Every port is published on 127.0.0.1 only. Grafana takes about a minute on its first start. It keeps the password from that first start, so change it in Grafana later, not only in the environment.
+
+History and alerts live in the named volumes `data` and `logs` and survive restarts and rebuilds. `docker compose down` keeps them; `docker compose down -v` deletes them.
+
+| Hardening | Setting |
+|---|---|
+| User | 10001, no root |
+| Filesystem | Read-only, except `data`, `logs` and a 16 MB `/tmp` |
+| Capabilities | All dropped, `no-new-privileges` |
+| Limits | 256 MB memory, 100 processes |
+| Dependencies | Pinned with hashes |
+
+Ping still works without capabilities because the compose file sets `net.ipv4.ping_group_range`, which allows unprivileged ICMP sockets. TCP checks need no special rights.
+
+To reach a service on the Docker host, use `host.docker.internal` as the host name in `targets.yaml` (Docker Desktop).
+
+## Run it with Python
+
+Tested with Python 3.12.
+
+```bash
+pip install -r requirements.txt
+python monitor.py            # check every target once and print the result
+python monitor.py --serve    # start the dashboard; needs MONITOR_USER and MONITOR_PASSWORD
+```
+
+## Targets
+
+Edit `targets.yaml`. Names must be unique, because history is stored by name.
+
+```yaml
+targets:
+  - name: Gateway
+    host: 192.168.10.1
+    type: ping
+  - name: Intranet
+    host: 192.168.50.80
+    type: tcp
+    port: 443
+```
+
+Only add hosts you are allowed to check.
+
+## Web pages and settings
 
 | Path | Login | Returns |
 |------|-------|---------|
@@ -111,6 +71,7 @@ The dashboard listens on http://127.0.0.1:5055. Set `MONITOR_HOST` or `MONITOR_P
 | `/api/status` | yes | Current state of every target |
 | `/api/history?target=NAME&limit=100` | yes | Past results, newest first; both parameters are optional |
 | `/api/incidents?limit=100` | yes | Outages, newest first; `ended` is null while one is ongoing |
+| `/metrics` | yes | Prometheus metrics |
 | `/health` | no | 200 while checks run and are saved, otherwise 503 |
 
 | Environment variable | Default | Purpose |
@@ -126,228 +87,59 @@ The dashboard listens on http://127.0.0.1:5055. Set `MONITOR_HOST` or `MONITOR_P
 
 Basic Auth sends the password unencrypted, so put the dashboard behind HTTPS before exposing it beyond your own machine.
 
-### Option 2: Docker Deployment
+## Alerts
 
-**Prerequisites:**
-- Docker installed
+Alerts go to the console and `logs/alerts.log`, plus a webhook or Telegram if configured:
 
-**Steps:**
-
-1. Clone and navigate to repository:
-```bash
-git clone https://github.com/shreyas1405/host-monitor.git
-cd host-monitor
+```
+[ALERT] 2026-01-01T10:31:20+00:00 - Intranet (192.168.50.80:443) - timed out
+[RECOVERY] 2026-01-01T10:36:00+00:00 - Intranet (192.168.50.80:443)
 ```
 
-2. Build the Docker image:
-```bash
-docker build -t host-monitor:latest .
-```
-
-3. Create/configure your targets.yaml file
-
-4. Run the container:
-```bash
-docker run -d \
-  --name host-monitor \
-  -p 127.0.0.1:5055:5055 \
-  -e MONITOR_USER -e MONITOR_PASSWORD \
-  -v $(pwd)/targets.yaml:/app/targets.yaml \
-  -v $(pwd)/data:/app/data \
-  -v $(pwd)/logs:/app/logs \
-  host-monitor:latest
-```
-
----
-
-## Configuration Guide
-
-### Configuration File Structure (YAML)
-
-```yaml
-monitor_config:
-  interval: 30          # Monitoring interval in seconds
-  timeout: 5            # Ping timeout in seconds
-  failed_threshold: 3   # Consecutive failures before alert
-  log_file: "csv/monitoring.csv"
-  alert_channels:
-    - console           # Print alerts to console
-    - file              # Log alerts to file
-    # - email           # Optional: email alerts (configure separately)
-
-hosts:
-  - name: "web-server"
-    ip: "192.168.1.100"
-    services:
-      - name: "HTTP"
-        port: 80
-      - name: "HTTPS"
-        port: 443
-  
-  - name: "database-server"
-    ip: "192.168.1.101"
-    services:
-      - name: "MySQL"
-        port: 3306
-```
-
-### Configuration Parameters
-
-| Parameter | Type | Description | Default |
-|-----------|------|-------------|----------|
-| `interval` | int | Monitoring check interval (seconds) | 30 |
-| `timeout` | int | Ping/connection timeout (seconds) | 5 |
-| `failed_threshold` | int | Consecutive failures before alert | 3 |
-| `log_file` | str | Path to CSV log file | csv/monitoring.csv |
-| `alert_channels` | list | Alert notification methods | [console, file] |
-
----
-
-## Usage Examples
-
-### Basic Monitoring
-
-Start monitoring with default configuration:
-```bash
-python monitor.py
-```
-
-Output:
-```
-[2025-01-01 10:30:15] MONITORING STARTED
-[2025-01-01 10:30:20] ✓ web-server (192.168.1.100) - ONLINE
-[2025-01-01 10:30:20] ✓ database-server (192.168.1.101) - ONLINE
-[2025-01-01 10:30:20] ✓ HTTP (web-server:80) - ACCESSIBLE
-[2025-01-01 10:30:20] ✓ MySQL (database-server:3306) - ACCESSIBLE
-```
-
-### Monitor with Custom Config
-
-Specify a custom configuration file:
-```bash
-python monitor.py --config custom_config.yaml
-```
-
-### Check Monitoring Logs
-
-View CSV logs:
-```bash
-cat csv/monitoring.csv
-```
-
----
-
-## Output & Logging
-
-### Console Output
-
-Real-time monitoring status:
-- ✓ (Green) = Host/Service is online/accessible
-- ✗ (Red) = Host/Service is offline/unreachable
-- ⚠ (Yellow) = Warning state
-
-### CSV Log Format
-
-```csv
-timestamp,event_type,host_name,ip_address,service_name,port,status,details
-2025-01-01 10:30:20,HOST_CHECK,web-server,192.168.1.100,,ONLINE,Ping successful
-2025-01-01 10:30:20,SERVICE_CHECK,web-server,192.168.1.100,HTTP,80,ACCESSIBLE,Connection successful
-2025-01-01 10:31:20,ALERT,database-server,192.168.1.101,MySQL,3306,DOWN,Connection timeout
-```
-
-### Alert Log File
-
-Alerts go to the console and `logs/alerts.log`, plus a webhook or Telegram if configured. Each outage is reported once when a target goes down and once when it recovers, not on every check:
-```
-[ALERT] 2025-01-01T10:31:20+00:00 - database-server (192.168.1.101) - No reply
-[RECOVERY] 2025-01-01T10:36:00+00:00 - database-server (192.168.1.101)
-```
-
-A target that keeps going up and down alerts at most once per `MONITOR_ALERT_COOLDOWN`. If it is still down when the cooldown ends, the delayed alert is sent then. Alert state is stored in the database, so restarting the monitor does not repeat an alert.
+One failed check is enough to alert, so a single lost ping counts as an outage. A target that keeps going up and down alerts at most once per `MONITOR_ALERT_COOLDOWN`. If it is still down when the cooldown ends, the delayed alert is sent then. Alert state is stored in the database, so a restart does not repeat an alert.
 
 To send alerts elsewhere, add a function that takes the event dict to `CHANNELS` in `alerts.py`.
 
----
+## Prometheus and Grafana
 
-## Technologies Used
+| Metric | Meaning |
+|---|---|
+| `target_up` | 1 up, 0 down. Absent until the first check |
+| `target_rtt_ms` | Last round-trip time. Absent while the target is down |
+| `probe_healthy` | 0 when checks have stopped or results are not being saved |
+| `probe_errors_total` | Failed or unsaved checks |
+| `alerts_fired_total` | Outage alerts sent |
+| `alerts_deduped_total` | Failed checks that did not send another alert |
 
-| Technology | Version | Purpose |
-|------------|---------|----------|
-| Python | 3.8+ | Core monitoring logic |
-| YAML | - | Configuration management |
-| CSV | - | Data logging and reporting |
-| Docker | Latest | Containerization |
-| Socket | Built-in | Service port checking |
-| ICMP/Ping | OS-level | Host availability checks |
+Counters start at zero when the process starts. An alert sent before Prometheus first reads the counter does not appear in the Grafana "Alerts sent" panel, but it is in `logs/alerts.log`.
 
----
+`deploy/alert-rules.yml` has rules for an unreachable monitor, stopped checks, a target that is down, flapping or slow, with unit tests in `deploy/alert-rules.test.yml`. No Alertmanager is included, so these alerts only appear at http://127.0.0.1:5056/alerts. To use the dashboard in your own Grafana, import `deploy/grafana/dashboards/host-monitor.json`; it expects a Prometheus data source with the UID `prometheus`.
 
-## Dependencies
+## Files
 
-See `requirements.txt` for complete list:
-- `PyYAML` - Configuration file parsing
-- `ping3` - ICMP ping functionality
-- Additional standard library modules (socket, csv, logging, etc.)
+| File | Purpose |
+|---|---|
+| `monitor.py` | Checks, web pages and API |
+| `storage.py` | SQLite history, incidents and alert state |
+| `alerts.py` | Alert channels |
+| `metrics.py` | Prometheus output |
+| `deploy/` | Prometheus and Grafana configuration |
+| `tests/` | Unit tests; no network access |
 
----
+## Tests
+
+```bash
+pip install --require-hashes -r requirements-dev.txt
+python -m pytest
+```
+
+CI also runs bandit, pip-audit, the Prometheus rule tests, and a container test that checks health, login and the non-root user.
 
 ## Troubleshooting
 
-### Issue: "Permission denied" when running ping
-**Solution:** ICMP ping may require root privileges on some systems.
-```bash
-sudo python monitor.py
-```
-
-### Issue: Docker container exits immediately
-**Check logs:**
-```bash
-docker logs host-monitor
-```
-Ensure your `targets.yaml` file is correctly formatted and mounted.
-
-### Issue: Service port not checking correctly
-**Verify:**
-- Target service is actually running
-- Firewall is not blocking the port
-- Port number is correct in configuration
-
-### Issue: CSV file grows too large
-**Solution:** Implement log rotation (coming in future updates) or manually archive logs:
-```bash
-mv csv/monitoring.csv csv/monitoring_$(date +%Y%m%d).csv
-```
-
----
-
-## Future Enhancements
-
-🚀 Planned features for upcoming versions:
-- Email alerting integration with SMTP
-- Web dashboard for monitoring visualization
-- Database backend (PostgreSQL/MongoDB) for scalable storage
-- Prometheus metrics export for Grafana integration
-- SNMPv3 monitoring support
-- Advanced analytics and trend prediction
-- Multi-user authentication and role-based access control
-- REST API for programmatic access
-- Custom alert scripts/webhooks
-
----
-
-## Project Learning Outcomes
-
-This project demonstrates:
-- ✅ Network protocol understanding (ICMP, TCP/IP, DNS)
-- ✅ Python socket programming and system calls
-- ✅ YAML configuration management
-- ✅ Event-driven architecture and logging
-- ✅ CSV data handling and storage
-- ✅ Docker containerization practices
-- ✅ Real-world monitoring system design
-- ✅ Error handling and resilience
-
----
+- **The container exits at once:** run `docker compose logs monitor`. The usual causes are a missing login or a mistake in `targets.yaml`.
+- **Ping reports "Permission denied" on Linux without Docker:** your user may not open ICMP sockets. Run `sudo sysctl net.ipv4.ping_group_range="0 2147483647"` instead of running the monitor as root.
+- **`/health` returns 503:** checks have stopped, or results cannot be saved. Check disk space and the logs.
 
 ## Contributing
 

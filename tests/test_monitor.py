@@ -97,10 +97,11 @@ class MonitorTests(unittest.TestCase):
         with mock.patch.dict(monitor.os.environ, {"MONITOR_AUTH_DISABLED": "true"}), \
                 mock.patch.object(monitor.Prober, "run"), \
                 mock.patch.object(monitor.waitress, "serve") as serve, \
+                mock.patch.object(monitor.socket, "create_server"), \
                 mock.patch.object(monitor.sys, "argv", ["monitor.py", "--serve"]):
             self.assertEqual(monitor.create_app().test_client().get("/api/status").status_code, 200)
             monitor.main()
-            serve.assert_called_once_with(mock.ANY, host="127.0.0.1", port=5055, ident=None)
+            serve.assert_called_once()
             monitor.os.environ["MONITOR_HOST"] = "0.0.0.0"
             with self.assertRaises(SystemExit):
                 monitor.main()
@@ -353,11 +354,17 @@ class MonitorTests(unittest.TestCase):
     def test_health_reveals_nothing_about_targets(self):
         self.assertNotIn("192.0.2.1", self.client().get("/health").text)
 
-    def test_serves_on_localhost_5055_by_default(self):
-        with mock.patch.object(monitor.Prober, "run"), mock.patch.object(monitor.waitress, "serve") as serve, \
+    def test_listens_on_localhost_5055_before_the_first_check(self):
+        steps = mock.Mock()
+        with mock.patch.object(monitor.Prober, "start", steps.first_check), \
+                mock.patch.object(monitor.socket, "create_server", steps.listen), \
+                mock.patch.object(monitor.waitress, "serve", steps.serve), \
                 mock.patch.object(monitor.sys, "argv", ["monitor.py", "--serve"]):
             monitor.main()
-        serve.assert_called_once_with(mock.ANY, host="127.0.0.1", port=5055, ident=None)
+        self.assertEqual(steps.mock_calls, [
+            mock.call.listen(("127.0.0.1", 5055), family=monitor.socket.AF_INET),
+            mock.call.first_check(),
+            mock.call.serve(mock.ANY, sockets=[steps.listen.return_value], ident=None)])
 
 
 if __name__ == "__main__":
