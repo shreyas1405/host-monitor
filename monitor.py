@@ -14,12 +14,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 
-from flask import Flask, abort, current_app, jsonify, render_template_string, request
+from flask import Flask, Response, abort, current_app, jsonify, render_template_string, request
 from flask_httpauth import HTTPBasicAuth
 from icmplib import ping
+import waitress
 import yaml
 
 import alerts
+import metrics
 import storage
 
 
@@ -121,7 +123,11 @@ def record_result(
         target.last_checked = now
 
     event = storage.record(now, target.name, status, rtt_ms, error, ALERT_COOLDOWN_SECONDS)
-    if event:
+    if event == "SUPPRESSED":
+        metrics.count("alerts_deduped_total", target.name)
+    elif event:
+        if event == "ALERT":
+            metrics.count("alerts_fired_total", target.name)
         alerts.send({"event": event, "target": target.name, "host": target.host, "port": target.port,
                      "time": storage.iso(now), "error": error})
     if os.environ.get("MONITOR_CSV_LOG", "").lower() == "true":
@@ -163,8 +169,9 @@ def check_tcp(target: Target, timeout: float = 1.0) -> None:
 
 def run_one_cycle() -> bool:
     """Check every target once. Returns False if any result could not be processed."""
-    ok = True
+    all_saved = True
     for t in TARGETS:
+        saved = True
         try:
             if t.type == "ping":
                 check_ping(t)
@@ -172,8 +179,10 @@ def run_one_cycle() -> bool:
                 check_tcp(t)
         except Exception:  # e.g. disk full: keep checking the other targets
             logging.exception("Check failed for %s", t.name)
-            ok = False
-    return ok
+            saved = all_saved = False
+        if not saved or t.status == "DOWN":
+            metrics.count("probe_errors_total", t.name)
+    return all_saved
 
 
 class Prober(threading.Thread):
@@ -196,10 +205,10 @@ class Prober(threading.Thread):
             time.sleep(PROBE_INTERVAL_SECONDS)
 
 
-def snapshot() -> List[dict]:
+def current_state() -> List[dict]:
     """Copy of the current state, safe to render while a probe is running."""
     with STATE_LOCK:
-        rows = [
+        return [
             {
                 "name": t.name,
                 "host": t.host,
@@ -212,6 +221,11 @@ def snapshot() -> List[dict]:
             }
             for t in TARGETS
         ]
+
+
+def snapshot() -> List[dict]:
+    """Current state plus uptime from the database."""
+    rows = current_state()
     for row in rows:
         row["uptime_percent"] = storage.uptime_percent(row["name"])
     return rows
@@ -400,6 +414,12 @@ def create_app() -> Flask:
             return jsonify(status="results are not being saved"), 503
         return jsonify(status="ok")
 
+    @app.route("/metrics")
+    @auth.login_required
+    def prometheus_metrics():
+        healthy = prober.is_alive() and prober.last_cycle_ok
+        return Response(metrics.render(current_state(), healthy), content_type="text/plain; version=0.0.4")
+
     prober.start()
     return app
 
@@ -418,7 +438,7 @@ def main():
         app = create_app()
         if app.config["CREDENTIALS"] is None and host not in ("127.0.0.1", "::1", "localhost"):
             raise SystemExit("MONITOR_AUTH_DISABLED needs MONITOR_HOST to be a loopback address.")
-        app.run(host=host, port=int(os.environ.get("MONITOR_PORT", "5055")))
+        waitress.serve(app, host=host, port=int(os.environ.get("MONITOR_PORT", "5055")), ident=None)
         return
     storage.init()
     run_one_cycle()

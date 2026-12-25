@@ -1,0 +1,60 @@
+# promtool test rules alert-rules.test.yml
+rule_files: [alert-rules.yml]
+evaluation_interval: 15s
+tests:
+  - name: one outage, reported after a minute and only for that target
+    interval: 15s
+    input_series:
+      - series: 'target_up{target="web"}'
+        values: '1x4 0x20'
+      - series: 'target_up{target="dns"}'
+        values: '1x24'
+    alert_rule_test:
+      - {eval_time: 1m45s, alertname: TargetDown, exp_alerts: []}
+      - eval_time: 3m
+        alertname: TargetDown
+        exp_alerts:
+          - exp_labels: {severity: critical, target: web}
+            exp_annotations: {summary: web has been down for a minute}
+  - name: flapping
+    interval: 15s
+    input_series:
+      - series: 'target_up{target="web"}'
+        values: '1 0 1 0 1 1x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: TargetFlapping
+        exp_alerts:
+          - exp_labels: {severity: warning, target: web}
+            exp_annotations: {summary: web changed state 4 times in 10 minutes}
+  - name: monitor unreachable and probes stopped
+    interval: 15s
+    input_series:
+      - series: 'up{job="host-monitor"}'
+        values: '0x20'
+      - series: 'probe_healthy'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HostMonitorUnreachable
+        exp_alerts:
+          - exp_labels: {severity: critical, job: host-monitor}
+            exp_annotations: {summary: "Prometheus cannot read host-monitor, so no target is being watched"}
+      - eval_time: 2m
+        alertname: ProbesNotRunning
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations: {summary: "host-monitor is up, but its checks have stopped or are not being saved"}
+  - name: slow target, but not LAN jitter
+    interval: 1m
+    input_series:
+      - series: 'target_rtt_ms{target="web"}'
+        values: '20x60 100x20'
+      - series: 'target_rtt_ms{target="lan"}'
+        values: '0.3x60 1.5x20'
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: TargetSlow
+        exp_alerts:
+          - exp_labels: {severity: warning, target: web}
+            exp_annotations: {summary: web is more than three times slower than over the past day}

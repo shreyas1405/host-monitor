@@ -56,7 +56,10 @@ def init() -> None:
 
 def record(ts: float, target: str, status: str, rtt_ms: Optional[float], error: Optional[str],
            cooldown: float) -> Optional[str]:
-    """Save one result and update its incident. Returns "ALERT", "RECOVERY" or None.
+    """Save one result and update its incident.
+
+    Returns "ALERT" or "RECOVERY" when one should be sent, "SUPPRESSED" for a failed check
+    that must not alert, and otherwise None.
 
     An outage alerts once. If the target already alerted within the cooldown, the alert
     waits, and is sent later only if the target is still down. Recovery is announced only
@@ -78,11 +81,11 @@ def record(ts: float, target: str, status: str, rtt_ms: Optional[float], error: 
             incident_id = db.execute("INSERT INTO incidents (target, started, error) VALUES (?, ?, ?)",
                                      (target, ts, error)).lastrowid
         elif incident["alerted"] is not None:
-            return None
+            return "SUPPRESSED"
         else:
             incident_id = incident["id"]
         if last_alert is not None and ts - last_alert < cooldown:
-            return None
+            return "SUPPRESSED"
         db.execute("UPDATE incidents SET alerted = ? WHERE id = ?", (ts, incident_id))
         return "ALERT"
 

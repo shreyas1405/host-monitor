@@ -12,12 +12,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 import alerts
+import metrics
 import monitor
 import storage
 
 LOGIN = {"MONITOR_USER": "alice", "MONITOR_PASSWORD": "test-only-password"}
 AUTH = tuple(LOGIN.values())
-PRIVATE_PATHS = ("/", "/api/status", "/api/history", "/api/incidents")
+PRIVATE_PATHS = ("/", "/api/status", "/api/history", "/api/incidents", "/metrics")
 
 
 def reply(loss=0.0, rtt=5.0):
@@ -53,6 +54,7 @@ class MonitorTests(unittest.TestCase):
         monitor.logging.disable(monitor.logging.CRITICAL)
         self.addCleanup(monitor.logging.disable, monitor.logging.NOTSET)
         storage.init()
+        metrics.reset()
 
     def client(self):
         with mock.patch.object(monitor.Prober, "run"):
@@ -94,11 +96,11 @@ class MonitorTests(unittest.TestCase):
     def test_login_can_be_disabled_only_on_loopback(self):
         with mock.patch.dict(monitor.os.environ, {"MONITOR_AUTH_DISABLED": "true"}), \
                 mock.patch.object(monitor.Prober, "run"), \
-                mock.patch.object(monitor.Flask, "run") as serve, \
+                mock.patch.object(monitor.waitress, "serve") as serve, \
                 mock.patch.object(monitor.sys, "argv", ["monitor.py", "--serve"]):
             self.assertEqual(monitor.create_app().test_client().get("/api/status").status_code, 200)
             monitor.main()
-            serve.assert_called_once_with(host="127.0.0.1", port=5055)
+            serve.assert_called_once_with(mock.ANY, host="127.0.0.1", port=5055, ident=None)
             monitor.os.environ["MONITOR_HOST"] = "0.0.0.0"
             with self.assertRaises(SystemExit):
                 monitor.main()
@@ -320,14 +322,42 @@ class MonitorTests(unittest.TestCase):
                 with self.subTest(path=path, limit=bad):
                     self.assertEqual(get(f"{path}?limit={bad}").status_code, 400)
 
+    def metric(self, client, name):
+        lines = client.get("/metrics", auth=AUTH).text.splitlines()
+        return {line.split()[0]: float(line.split()[1]) for line in lines if line.startswith(name)}
+
+    def test_metrics_count_alerts_and_suppressed_repeats(self):
+        client = self.client()
+        self.assertEqual(self.metric(client, "target_up"), {})  # nothing is known before the first check
+        self.assertEqual(self.metric(client, "alerts_fired_total"), {'alerts_fired_total{target="gateway"}': 0})
+        for up in (True, False, False, False, True, False):  # the second outage is inside the cooldown
+            self.probe(up)
+        for name, value in (("target_up", 0), ("probe_errors_total", 4), ("alerts_fired_total", 1),
+                            ("alerts_deduped_total", 3)):
+            with self.subTest(name):
+                self.assertEqual(self.metric(client, name), {f'{name}{{target="gateway"}}': value})
+        self.assertEqual(self.metric(client, "target_rtt_ms"), {})
+        self.probe(True)
+        self.assertEqual(self.metric(client, "target_rtt_ms"), {'target_rtt_ms{target="gateway"}': 5})
+
+    def test_metrics_count_unsaved_results_once(self):
+        self.ping.return_value = reply(loss=1.0)
+        with mock.patch.object(storage, "record", side_effect=sqlite3.OperationalError("disk full")):
+            monitor.run_one_cycle()
+        self.assertEqual(self.metric(self.client(), "probe_errors_total"), {'probe_errors_total{target="gateway"}': 1})
+
+    def test_metric_labels_are_escaped(self):
+        row = {"name": 'a"b\\c\nd', "status": "UP", "last_rtt_ms": 1.0}
+        self.assertIn('target_up{target="a\\"b\\\\c\\nd"} 1\n', metrics.render([row], True))
+
     def test_health_reveals_nothing_about_targets(self):
         self.assertNotIn("192.0.2.1", self.client().get("/health").text)
 
     def test_serves_on_localhost_5055_by_default(self):
-        with mock.patch.object(monitor.Prober, "run"), mock.patch.object(monitor.Flask, "run") as serve, \
+        with mock.patch.object(monitor.Prober, "run"), mock.patch.object(monitor.waitress, "serve") as serve, \
                 mock.patch.object(monitor.sys, "argv", ["monitor.py", "--serve"]):
             monitor.main()
-        serve.assert_called_once_with(host="127.0.0.1", port=5055)
+        serve.assert_called_once_with(mock.ANY, host="127.0.0.1", port=5055, ident=None)
 
 
 if __name__ == "__main__":
