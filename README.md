@@ -52,7 +52,8 @@ host-monitor/
 ├── Dockerfile             # Docker configuration
 ├── config_example.yaml    # Example configuration file
 ├── targets.yaml           # Default monitoring targets
-├── csv/                   # CSV logs directory (auto-created)
+├── test_monitor.py        # Unit tests (no network access)
+├── logs/                  # status_log.csv and alerts.log (auto-created)
 ├── .gitignore            # Git ignore rules
 └── README.md             # This file
 ```
@@ -87,10 +88,27 @@ cp config_example.yaml targets.yaml
 # Edit targets.yaml to add your hosts and services
 ```
 
-4. Run the monitor:
+4. Check every target once and print the result:
 ```bash
 python monitor.py
 ```
+
+5. Or start the web dashboard. It needs a login from the environment and will not start without one:
+```bash
+export MONITOR_USER=admin
+export MONITOR_PASSWORD='choose-a-long-password'
+python monitor.py --serve
+```
+
+The dashboard listens on http://127.0.0.1:5055. Set `MONITOR_HOST` or `MONITOR_PORT` to change that. A background thread checks the targets every 10 seconds, so loading a page never starts a check.
+
+| Path | Login | Returns |
+|------|-------|---------|
+| `/` | yes | HTML dashboard |
+| `/api/status` | yes | Current state of every target as JSON |
+| `/health` | no | 200 while the background checks run, 503 if they stopped |
+
+Basic Auth sends the password unencrypted, so put the dashboard behind HTTPS before exposing it beyond your own machine.
 
 ### Option 2: Docker Deployment
 
@@ -116,8 +134,10 @@ docker build -t host-monitor:latest .
 ```bash
 docker run -d \
   --name host-monitor \
+  -p 127.0.0.1:5055:5055 \
+  -e MONITOR_USER -e MONITOR_PASSWORD \
   -v $(pwd)/targets.yaml:/app/targets.yaml \
-  -v $(pwd)/csv:/app/csv \
+  -v $(pwd)/logs:/app/logs \
   host-monitor:latest
 ```
 
@@ -220,12 +240,13 @@ timestamp,event_type,host_name,ip_address,service_name,port,status,details
 
 ### Alert Log File
 
-Alerts are logged to `csv/alerts.log`:
+Alerts go to the console and `logs/alerts.log`. Each outage is reported once when a target goes down and once when it recovers, not on every check:
 ```
-[ALERT] 2025-01-01 10:31:20 - database-server (192.168.1.101) OFFLINE
-[ALERT] 2025-01-01 10:35:20 - MySQL service (port 3306) UNREACHABLE
-[RECOVERY] 2025-01-01 10:36:00 - database-server (192.168.1.101) BACK ONLINE
+[ALERT] 2025-01-01T10:31:20.104512+00:00 - database-server (192.168.1.101)
+[RECOVERY] 2025-01-01T10:36:00.291034+00:00 - database-server (192.168.1.101)
 ```
+
+To send alerts elsewhere, append a function `hook(event, target)` to `ALERT_HOOKS` in `monitor.py`.
 
 ---
 

@@ -7,10 +7,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-ENV FLASK_APP=monitor.py
+ENV MONITOR_HOST=0.0.0.0
 ENV TG_TOKEN=""
 ENV TG_CHAT_ID=""
 
-EXPOSE 5000
+EXPOSE 5055
 
-CMD ["flask", "run", "--host=0.0.0.0", "--port=5000"]
+# Needs MONITOR_USER and MONITOR_PASSWORD at run time; the container exits without them.
+CMD ["python", "monitor.py", "--serve"]

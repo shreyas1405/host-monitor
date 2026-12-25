@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+import hmac
+import logging
 import socket
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Literal, List, Optional
+from typing import Callable, Literal, List, Optional
 
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import deque
 from pathlib import Path
 import os
 
-from flask import Flask, render_template_string
+from flask import Flask, current_app, jsonify, render_template_string
 from flask_httpauth import HTTPBasicAuth
-from werkzeug.security import generate_password_hash, check_password_hash
 from icmplib import ping
 import yaml
 
@@ -37,6 +40,11 @@ class Target:
 
 CONFIG_PATH = Path("targets.yaml")
 LOG_PATH = Path("logs") / "status_log.csv"
+ALERT_LOG_PATH = Path("logs") / "alerts.log"
+PROBE_INTERVAL_SECONDS = 10
+
+# Guards Target fields. Never held while probing, so pages do not wait on the network.
+STATE_LOCK = threading.Lock()
 
 
 def load_targets() -> List[Target]:
@@ -81,7 +89,7 @@ def log_result(target: Target) -> None:
             )
         writer.writerow(
             [
-                datetime.utcnow().isoformat(),
+                datetime.now(timezone.utc).isoformat(),
                 target.name,
                 target.host,
                 target.type,
@@ -95,8 +103,47 @@ def log_result(target: Target) -> None:
         )
 
 
+def log_alert(event: str, target: Target) -> None:
+    port = f":{target.port}" if target.port else ""
+    line = f"[{event}] {datetime.now(timezone.utc).isoformat()} - {target.name} ({target.host}{port})"
+    logging.warning(line)
+    ALERT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with ALERT_LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+# Each hook is called as hook(event, target) once per change, event is "ALERT" or "RECOVERY".
+ALERT_HOOKS: List[Callable[[str, Target], None]] = [log_alert]
+
+
+def record_result(
+    target: Target, status: str, rtt_ms: Optional[float] = None, error: Optional[str] = None
+) -> None:
+    """Store one probe result, log it, and alert only when the status changed."""
+    with STATE_LOCK:
+        previous = target.status
+        target.status = status
+        target.last_rtt_ms = rtt_ms
+        target.last_error = error
+        target.last_checked = time.time()
+        target.history.append(status)
+
+    if status == "DOWN" and previous != "DOWN":
+        event = "ALERT"
+    elif status == "UP" and previous == "DOWN":
+        event = "RECOVERY"
+    else:
+        event = None
+    if event:
+        for hook in ALERT_HOOKS:
+            try:
+                hook(event, target)
+            except Exception:
+                logging.exception("Alert hook failed for %s", target.name)
+    log_result(target)
+
+
 def check_ping(target: Target, count: int = 1, timeout: float = 1.0) -> None:
-    prev_status = target.status
     try:
         result = ping(
             target.host,
@@ -105,55 +152,45 @@ def check_ping(target: Target, count: int = 1, timeout: float = 1.0) -> None:
             interval=0.2,
             privileged=False,
         )
-        target.status = "UP" if result.packet_loss < 1.0 else "DOWN"
-        target.last_rtt_ms = result.avg_rtt
-        target.last_error = None
-        target.history.append(target.status)
     except Exception as e:
-        target.status = "DOWN"
-        target.last_rtt_ms = None
-        target.last_error = str(e)
-        target.history.append(target.status)
-    finally:
-        target.last_checked = time.time()
-        log_result(target)
+        record_result(target, "DOWN", error=str(e))
+        return
+    if result.packet_loss < 1.0:
+        record_result(target, "UP", rtt_ms=result.avg_rtt)
+    else:
+        record_result(target, "DOWN", error="No reply")
 
 
 def check_tcp(target: Target, timeout: float = 1.0) -> None:
-    prev_status = target.status
-
     if target.port is None:
-        target.status = "DOWN"
-        target.last_error = "TCP check requires port"
-        target.last_checked = time.time()
-        target.history.append(target.status)
-        log_result(target)
+        record_result(target, "DOWN", error="TCP check requires port")
         return
 
     start = time.perf_counter_ns()
     try:
         with socket.create_connection((target.host, target.port), timeout=timeout):
-            end = time.perf_counter_ns()
-            target.status = "UP"
-            target.last_rtt_ms = (end - start) / 1e6
-            target.last_error = None
-            target.history.append(target.status)
+            rtt_ms = (time.perf_counter_ns() - start) / 1e6
     except Exception as e:
-        target.status = "DOWN"
-        target.last_rtt_ms = None
-        target.last_error = str(e)
-        target.history.append(target.status)
-    finally:
-        target.last_checked = time.time()
-        log_result(target)
+        record_result(target, "DOWN", error=str(e))
+        return
+    record_result(target, "UP", rtt_ms=rtt_ms)
 
 
 def run_one_cycle() -> None:
     for t in TARGETS:
-        if t.type == "ping":
-            check_ping(t)
-        elif t.type == "tcp":
-            check_tcp(t)
+        try:
+            if t.type == "ping":
+                check_ping(t)
+            elif t.type == "tcp":
+                check_tcp(t)
+        except Exception:  # e.g. disk full while logging: keep checking the other targets
+            logging.exception("Check failed for %s", t.name)
+
+
+def probe_forever() -> None:
+    while True:
+        run_one_cycle()
+        time.sleep(PROBE_INTERVAL_SECONDS)
 
 
 def uptime_percent(target: Target) -> float:
@@ -163,20 +200,52 @@ def uptime_percent(target: Target) -> float:
     return (up / len(target.history)) * 100.0
 
 
-app = Flask(__name__)
+def snapshot() -> List[dict]:
+    """Copy of the current state, safe to render while a probe is running."""
+    with STATE_LOCK:
+        return [
+            {
+                "name": t.name,
+                "host": t.host,
+                "type": t.type,
+                "port": t.port,
+                "status": t.status,
+                "last_rtt_ms": t.last_rtt_ms,
+                "uptime_percent": uptime_percent(t),
+                "last_checked": datetime.fromtimestamp(t.last_checked, timezone.utc).isoformat(
+                    timespec="seconds"
+                )
+                if t.last_checked
+                else None,
+                "last_error": t.last_error,
+            }
+            for t in TARGETS
+        ]
+
 
 # ---------- Basic Auth setup ----------
 
 auth = HTTPBasicAuth()
 
-# Change this to your own username/password
-users = {
-    "admin": generate_password_hash("ChangeThisPassword")
-}
+
+def load_credentials() -> tuple[str, str]:
+    """Read the login from the environment. There is deliberately no default."""
+    user = os.environ.get("MONITOR_USER")
+    password = os.environ.get("MONITOR_PASSWORD")
+    if not user or not password:
+        raise RuntimeError("Set MONITOR_USER and MONITOR_PASSWORD before starting the web server.")
+    if password == "ChangeThisPassword":
+        raise RuntimeError("MONITOR_PASSWORD is the old published default. Choose another one.")
+    return user, password
+
 
 @auth.verify_password
 def verify_password(username, password):
-    if username in users and check_password_hash(users.get(username), password):
+    # Constant-time comparison. Hashing would only add CPU load: the environment holds the plain text.
+    expected_user, expected_password = current_app.config["CREDENTIALS"]
+    user_ok = hmac.compare_digest(username.encode(), expected_user.encode())
+    password_ok = hmac.compare_digest(password.encode(), expected_password.encode())
+    if user_ok and password_ok:
         return username
 
 # ---------- HTML Template with Bootstrap ----------
@@ -235,7 +304,7 @@ TEMPLATE = """
               <th>Status</th>
               <th>RTT (ms)</th>
               <th>Uptime (%)</th>
-              <th>Last Checked (epoch)</th>
+              <th>Last Checked (UTC)</th>
               <th>Error</th>
             </tr>
           </thead>
@@ -263,14 +332,8 @@ TEMPLATE = """
                 {% endif %}
               </td>
               <td>{{ '%.2f'|format(t.last_rtt_ms) if t.last_rtt_ms is not none else '-' }}</td>
-              <td>{{ '%.1f'|format(uptime_percent(t)) }}</td>
-              <td>
-                {% if t.last_checked %}
-                  {{ t.last_checked | int }}
-                {% else %}
-                  -
-                {% endif %}
-              </td>
+              <td>{{ '%.1f'|format(t.uptime_percent) }}</td>
+              <td>{{ t.last_checked if t.last_checked else '-' }}</td>
               <td>{{ t.last_error if t.last_error else '-' }}</td>
             </tr>
             {% endfor %}
@@ -291,11 +354,29 @@ TEMPLATE = """
 """
 
 
-@app.route("/")
-@auth.login_required
-def index():
-    run_one_cycle()
-    return render_template_string(TEMPLATE, targets=TARGETS, uptime_percent=uptime_percent)
+def create_app() -> Flask:
+    """App factory, also used by `flask run`. Fails when no login is configured."""
+    app = Flask(__name__)
+    app.config["CREDENTIALS"] = load_credentials()
+    probe = threading.Thread(target=probe_forever, name="probe", daemon=True)
+
+    @app.route("/")
+    @auth.login_required
+    def index():
+        return render_template_string(TEMPLATE, targets=snapshot())
+
+    @app.route("/api/status")
+    @auth.login_required
+    def api_status():
+        return jsonify(targets=snapshot())
+
+    @app.route("/health")
+    def health():  # no login, so it reveals nothing about the targets
+        alive = probe.is_alive()
+        return jsonify(status="ok" if alive else "probe stopped"), 200 if alive else 503
+
+    probe.start()
+    return app
 
 
 def print_status():
@@ -307,6 +388,12 @@ def print_status():
 
 
 def main():
+    if "--serve" in sys.argv[1:]:
+        create_app().run(
+            host=os.environ.get("MONITOR_HOST", "127.0.0.1"),
+            port=int(os.environ.get("MONITOR_PORT", "5055")),
+        )
+        return
     run_one_cycle()
     print_status()
 
