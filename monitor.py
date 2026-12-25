@@ -1,21 +1,28 @@
 from __future__ import annotations
 
+import hmac
+import logging
 import socket
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Literal, List, Optional
 
 import csv
-from datetime import datetime
-from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 import os
 
-from flask import Flask, render_template_string
+from flask import Flask, Response, abort, current_app, jsonify, render_template_string, request
 from flask_httpauth import HTTPBasicAuth
-from werkzeug.security import generate_password_hash, check_password_hash
 from icmplib import ping
+import waitress
 import yaml
+
+import alerts
+import metrics
+import storage
 
 
 CheckType = Literal["ping", "tcp"]
@@ -32,11 +39,17 @@ class Target:
     last_rtt_ms: Optional[float] = field(default=None)
     last_checked: Optional[float] = field(default=None)
     last_error: Optional[str] = field(default=None)
-    history: deque[str] = field(default_factory=lambda: deque(maxlen=100))
 
 
 CONFIG_PATH = Path("targets.yaml")
 LOG_PATH = Path("logs") / "status_log.csv"
+PROBE_INTERVAL_SECONDS = 10
+PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
+ALERT_COOLDOWN_SECONDS = float(os.environ.get("MONITOR_ALERT_COOLDOWN", "300"))
+RETENTION_DAYS = float(os.environ.get("MONITOR_RETENTION_DAYS", "30"))
+
+# Guards Target fields. Never held while probing, so pages do not wait on the network.
+STATE_LOCK = threading.Lock()
 
 
 def load_targets() -> List[Target]:
@@ -55,6 +68,8 @@ def load_targets() -> List[Target]:
                 port=entry.get("port"),
             )
         )
+    if len({t.name for t in targets}) != len(targets):
+        raise ValueError(f"{CONFIG_PATH}: target names must be unique, history is stored by name")
     return targets
 
 
@@ -62,6 +77,7 @@ TARGETS: List[Target] = load_targets()
 
 
 def log_result(target: Target) -> None:
+    """Append to the CSV log, for tools that read it. Enabled with MONITOR_CSV_LOG=true."""
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     is_new = not LOG_PATH.exists()
     with LOG_PATH.open(mode="a", newline="") as f:
@@ -81,7 +97,7 @@ def log_result(target: Target) -> None:
             )
         writer.writerow(
             [
-                datetime.utcnow().isoformat(),
+                datetime.now(timezone.utc).isoformat(),
                 target.name,
                 target.host,
                 target.type,
@@ -95,8 +111,30 @@ def log_result(target: Target) -> None:
         )
 
 
+def record_result(
+    target: Target, status: str, rtt_ms: Optional[float] = None, error: Optional[str] = None
+) -> None:
+    """Publish one probe result to the pages, the database and, on a change, the alert channels."""
+    now = time.time()
+    with STATE_LOCK:
+        target.status = status
+        target.last_rtt_ms = rtt_ms
+        target.last_error = error
+        target.last_checked = now
+
+    event = storage.record(now, target.name, status, rtt_ms, error, ALERT_COOLDOWN_SECONDS)
+    if event == "SUPPRESSED":
+        metrics.count("alerts_deduped_total", target.name)
+    elif event:
+        if event == "ALERT":
+            metrics.count("alerts_fired_total", target.name)
+        alerts.send({"event": event, "target": target.name, "host": target.host, "port": target.port,
+                     "time": storage.iso(now), "error": error})
+    if os.environ.get("MONITOR_CSV_LOG", "").lower() == "true":
+        log_result(target)
+
+
 def check_ping(target: Target, count: int = 1, timeout: float = 1.0) -> None:
-    prev_status = target.status
     try:
         result = ping(
             target.host,
@@ -105,78 +143,124 @@ def check_ping(target: Target, count: int = 1, timeout: float = 1.0) -> None:
             interval=0.2,
             privileged=False,
         )
-        target.status = "UP" if result.packet_loss < 1.0 else "DOWN"
-        target.last_rtt_ms = result.avg_rtt
-        target.last_error = None
-        target.history.append(target.status)
     except Exception as e:
-        target.status = "DOWN"
-        target.last_rtt_ms = None
-        target.last_error = str(e)
-        target.history.append(target.status)
-    finally:
-        target.last_checked = time.time()
-        log_result(target)
+        record_result(target, "DOWN", error=str(e))
+        return
+    if result.packet_loss < 1.0:
+        record_result(target, "UP", rtt_ms=result.avg_rtt)
+    else:
+        record_result(target, "DOWN", error="No reply")
 
 
 def check_tcp(target: Target, timeout: float = 1.0) -> None:
-    prev_status = target.status
-
     if target.port is None:
-        target.status = "DOWN"
-        target.last_error = "TCP check requires port"
-        target.last_checked = time.time()
-        target.history.append(target.status)
-        log_result(target)
+        record_result(target, "DOWN", error="TCP check requires port")
         return
 
     start = time.perf_counter_ns()
     try:
         with socket.create_connection((target.host, target.port), timeout=timeout):
-            end = time.perf_counter_ns()
-            target.status = "UP"
-            target.last_rtt_ms = (end - start) / 1e6
-            target.last_error = None
-            target.history.append(target.status)
+            rtt_ms = (time.perf_counter_ns() - start) / 1e6
     except Exception as e:
-        target.status = "DOWN"
-        target.last_rtt_ms = None
-        target.last_error = str(e)
-        target.history.append(target.status)
-    finally:
-        target.last_checked = time.time()
-        log_result(target)
+        record_result(target, "DOWN", error=str(e))
+        return
+    record_result(target, "UP", rtt_ms=rtt_ms)
 
 
-def run_one_cycle() -> None:
+def run_one_cycle() -> bool:
+    """Check every target once. Returns False if any result could not be processed."""
+    all_saved = True
     for t in TARGETS:
-        if t.type == "ping":
-            check_ping(t)
-        elif t.type == "tcp":
-            check_tcp(t)
+        saved = True
+        try:
+            if t.type == "ping":
+                check_ping(t)
+            elif t.type == "tcp":
+                check_tcp(t)
+        except Exception:  # e.g. disk full: keep checking the other targets
+            logging.exception("Check failed for %s", t.name)
+            saved = all_saved = False
+        if not saved or t.status == "DOWN":
+            metrics.count("probe_errors_total", t.name)
+    return all_saved
 
 
-def uptime_percent(target: Target) -> float:
-    if not target.history:
-        return 0.0
-    up = sum(1 for s in target.history if s == "UP")
-    return (up / len(target.history)) * 100.0
+class Prober(threading.Thread):
+    """Checks all targets in the background and deletes old history once a day."""
+
+    def __init__(self) -> None:
+        super().__init__(name="probe", daemon=True)
+        self.last_cycle_ok = True
+
+    def run(self) -> None:
+        next_prune = 0.0
+        while True:
+            self.last_cycle_ok = run_one_cycle()
+            if time.time() >= next_prune:
+                try:
+                    storage.prune(time.time() - RETENTION_DAYS * 24 * 60 * 60)
+                    next_prune = time.time() + PRUNE_INTERVAL_SECONDS
+                except Exception:
+                    logging.exception("Deleting old history failed")
+            time.sleep(PROBE_INTERVAL_SECONDS)
 
 
-app = Flask(__name__)
+def current_state() -> List[dict]:
+    """Copy of the current state, safe to render while a probe is running."""
+    with STATE_LOCK:
+        return [
+            {
+                "name": t.name,
+                "host": t.host,
+                "type": t.type,
+                "port": t.port,
+                "status": t.status,
+                "last_rtt_ms": t.last_rtt_ms,
+                "last_checked": storage.iso(t.last_checked),
+                "last_error": t.last_error,
+            }
+            for t in TARGETS
+        ]
+
+
+def snapshot() -> List[dict]:
+    """Current state plus uptime from the database."""
+    rows = current_state()
+    for row in rows:
+        row["uptime_percent"] = storage.uptime_percent(row["name"])
+    return rows
+
 
 # ---------- Basic Auth setup ----------
 
 auth = HTTPBasicAuth()
 
-# Change this to your own username/password
-users = {
-    "admin": generate_password_hash("ChangeThisPassword")
-}
+
+def load_credentials() -> Optional[tuple[str, str]]:
+    """Read the login from the environment. Returns None only when login is explicitly disabled."""
+    if os.environ.get("MONITOR_AUTH_DISABLED", "false").lower() == "true":
+        if os.environ.get("ENV", "").lower() == "production":
+            raise RuntimeError("MONITOR_AUTH_DISABLED is not allowed with ENV=production.")
+        logging.warning("Login is disabled: anyone who can reach this port sees the dashboard.")
+        return None
+    user = os.environ.get("MONITOR_USER")
+    password = os.environ.get("MONITOR_PASSWORD")
+    if not user or not password:
+        raise RuntimeError("Set MONITOR_USER and MONITOR_PASSWORD before starting the web server.")
+    if password == "ChangeThisPassword":
+        raise RuntimeError("MONITOR_PASSWORD is the old published default. Choose another one.")
+    return user, password
+
 
 @auth.verify_password
 def verify_password(username, password):
-    if username in users and check_password_hash(users.get(username), password):
+    # Constant-time comparison. Hashing would only add CPU load: the environment holds the plain text.
+    if current_app.config["CREDENTIALS"] is None:
+        return "anonymous"
+    expected_user, expected_password = current_app.config["CREDENTIALS"]
+    user_ok = hmac.compare_digest(username.encode(), expected_user.encode())
+    password_ok = hmac.compare_digest(password.encode(), expected_password.encode())
+    if user_ok and password_ok:
         return username
 
 # ---------- HTML Template with Bootstrap ----------
@@ -235,7 +319,7 @@ TEMPLATE = """
               <th>Status</th>
               <th>RTT (ms)</th>
               <th>Uptime (%)</th>
-              <th>Last Checked (epoch)</th>
+              <th>Last Checked (UTC)</th>
               <th>Error</th>
             </tr>
           </thead>
@@ -263,14 +347,8 @@ TEMPLATE = """
                 {% endif %}
               </td>
               <td>{{ '%.2f'|format(t.last_rtt_ms) if t.last_rtt_ms is not none else '-' }}</td>
-              <td>{{ '%.1f'|format(uptime_percent(t)) }}</td>
-              <td>
-                {% if t.last_checked %}
-                  {{ t.last_checked | int }}
-                {% else %}
-                  -
-                {% endif %}
-              </td>
+              <td>{{ '%.1f'|format(t.uptime_percent) }}</td>
+              <td>{{ t.last_checked if t.last_checked else '-' }}</td>
               <td>{{ t.last_error if t.last_error else '-' }}</td>
             </tr>
             {% endfor %}
@@ -291,11 +369,59 @@ TEMPLATE = """
 """
 
 
-@app.route("/")
-@auth.login_required
-def index():
-    run_one_cycle()
-    return render_template_string(TEMPLATE, targets=TARGETS, uptime_percent=uptime_percent)
+def requested_limit() -> int:
+    try:
+        limit = int(request.args.get("limit", "100"))
+    except ValueError:
+        limit = 0
+    if not 1 <= limit <= 1000:
+        abort(400, "limit must be a number from 1 to 1000")
+    return limit
+
+
+def create_app() -> Flask:
+    """App factory, also used by `flask run`. Fails when no login is configured."""
+    app = Flask(__name__)
+    app.config["CREDENTIALS"] = load_credentials()
+    storage.init()
+    prober = Prober()
+
+    @app.route("/")
+    @auth.login_required
+    def index():
+        return render_template_string(TEMPLATE, targets=snapshot())
+
+    @app.route("/api/status")
+    @auth.login_required
+    def api_status():
+        return jsonify(targets=snapshot())
+
+    @app.route("/api/history")
+    @auth.login_required
+    def api_history():
+        return jsonify(history=storage.history(request.args.get("target"), requested_limit()))
+
+    @app.route("/api/incidents")
+    @auth.login_required
+    def api_incidents():
+        return jsonify(incidents=storage.incidents(requested_limit()))
+
+    @app.route("/health")
+    def health():  # no login, so it reveals nothing about the targets
+        if not prober.is_alive():
+            return jsonify(status="probe stopped"), 503
+        if not prober.last_cycle_ok:
+            return jsonify(status="results are not being saved"), 503
+        return jsonify(status="ok")
+
+    @app.route("/metrics")
+    @auth.login_required
+    def prometheus_metrics():
+        healthy = prober.is_alive() and prober.last_cycle_ok
+        return Response(metrics.render(current_state(), healthy), content_type="text/plain; version=0.0.4")
+
+    prober.start()
+    return app
 
 
 def print_status():
@@ -307,6 +433,17 @@ def print_status():
 
 
 def main():
+    if "--serve" in sys.argv[1:]:
+        host = os.environ.get("MONITOR_HOST", "127.0.0.1")
+        # Listen before the first check, so a target on this port is not reported down at startup.
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        listener = socket.create_server((host, int(os.environ.get("MONITOR_PORT", "5055"))), family=family)
+        app = create_app()
+        if app.config["CREDENTIALS"] is None and host not in ("127.0.0.1", "::1", "localhost"):
+            raise SystemExit("MONITOR_AUTH_DISABLED needs MONITOR_HOST to be a loopback address.")
+        waitress.serve(app, sockets=[listener], ident=None)
+        return
+    storage.init()
     run_one_cycle()
     print_status()
 

@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Compile every Python file
+        run: git ls-files -z '*.py' | xargs -0 python -m py_compile
+      - run: python -m pytest
+      - name: Static security scan (medium and above fail the build)
+        run: bandit -q -ll -r . -x ./tests
+      - name: Known vulnerabilities in pinned packages
+        run: pip-audit --require-hashes -r requirements-dev.txt
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MONITOR_USER: ci
+      MONITOR_PASSWORD: ci-only-${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker compose --profile monitoring config -q
+      - name: Check and test the Prometheus rules
+        run: |
+          docker run --rm --network none -v "$PWD/deploy:/deploy:ro" -w /deploy --entrypoint sh prom/prometheus:v3.17.0 \
+            -c 'promtool check rules alert-rules.yml && promtool test rules alert-rules.test.yml'
+      - run: docker compose build monitor
+      - name: Start it and check health, login and hardening
+        run: |
+          printf 'targets:\n  - {name: self, host: 127.0.0.1, type: tcp, port: 5055}\n' > ci-targets.yaml
+          TARGETS_FILE=./ci-targets.yaml docker compose up -d --wait monitor
+          url=http://127.0.0.1:5055
+          test "$(curl -s -o /dev/null -w '%{http_code}' $url/metrics)" = 401
+          curl -sf -u "$MONITOR_USER:$MONITOR_PASSWORD" $url/metrics | grep -x 'target_up{target="self"} 1'
+          test "$(docker compose exec -T monitor id -u)" = 10001
+      - if: failure()
+        run: docker compose logs monitor

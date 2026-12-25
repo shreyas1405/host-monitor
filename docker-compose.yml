@@ -1,0 +1,86 @@
+# Monitor only:              docker compose up -d --build
+# With Prometheus + Grafana: docker compose --profile monitoring up -d --build
+# Needs MONITOR_USER and MONITOR_PASSWORD, from the shell or a .env file (git-ignored).
+name: host-monitor
+
+x-hardening: &hardening
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  monitor:
+    <<: *hardening
+    build: .
+    image: host-monitor:2.0
+    ports: ["127.0.0.1:5055:5055"]
+    environment:
+      MONITOR_USER: ${MONITOR_USER:?set a dashboard user name}
+      MONITOR_PASSWORD: ${MONITOR_PASSWORD:?set a dashboard password}
+      MONITOR_ALERT_COOLDOWN: ${MONITOR_ALERT_COOLDOWN:-300}
+      MONITOR_RETENTION_DAYS: ${MONITOR_RETENTION_DAYS:-30}
+      MONITOR_WEBHOOK_URL: ${MONITOR_WEBHOOK_URL:-}
+      TG_TOKEN: ${TG_TOKEN:-}
+      TG_CHAT_ID: ${TG_CHAT_ID:-}
+    volumes:
+      - ${TARGETS_FILE:-./targets.yaml}:/app/targets.yaml:ro
+      - data:/app/data
+      - logs:/app/logs
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777,noexec,nosuid,nodev"]
+    # TCP checks need no privileges. Ping uses unprivileged ICMP sockets, which this kernel
+    # setting allows for every group, so ping works although all capabilities are dropped.
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
+    mem_limit: 256m
+    pids_limit: 100
+
+  prometheus:
+    <<: *hardening
+    image: prom/prometheus:v3.17.0
+    profiles: [monitoring]
+    ports: ["127.0.0.1:5056:9090"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - prometheus:/prometheus
+    secrets: [monitor_user, monitor_password]
+    depends_on: [monitor]
+    mem_limit: 512m
+    pids_limit: 200
+
+  grafana:
+    <<: *hardening
+    image: grafana/grafana:13.4.1
+    profiles: [monitoring]
+    ports: ["127.0.0.1:5057:3000"]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${MONITOR_USER:?set a dashboard user name}
+      GF_SECURITY_ADMIN_PASSWORD: ${MONITOR_PASSWORD:?set a dashboard password}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    depends_on: [prometheus]
+    mem_limit: 512m
+    pids_limit: 200
+
+volumes:
+  data:
+  logs:
+  prometheus:
+  grafana:
+
+secrets:
+  monitor_user:
+    environment: MONITOR_USER
+  monitor_password:
+    environment: MONITOR_PASSWORD
